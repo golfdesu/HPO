@@ -2,6 +2,7 @@ import os
 import sys
 import gc
 import json
+import math
 import time
 import subprocess
 import warnings
@@ -147,6 +148,9 @@ exo_col_names = ['temp', 'rhum', 'wspd', 'pres', 'apparent_temp', 'tempMean_48']
 exo_indices = [i for i, c in enumerate(cols) if c in exo_col_names]
 endo_indices = [i for i, c in enumerate(cols) if c not in exo_col_names] + [TARGET_CH_IDX]
 
+# Peak Load Threshold in MinMax-scaled space (strictly from TRAIN — zero leakage)
+peak_threshold_scaled = float(np.percentile(y_train_scaled, 80))
+
 LOOKBACK = 96
 HORIZON  = 48
 
@@ -170,7 +174,7 @@ print(f"Dataset Loaded: {data_path} | Train Sequences: {len(train_dataset)}, Val
 print(f"Variates: {NUM_VARIATES} (Endogenous: {len(endo_indices)}, Exogenous: {len(exo_indices)})")
 
 # ==============================================================================
-# 2. Architectural Components (Inverted Custom Transformer Engine)
+# 2. Architectural Components (Inverted Custom Transformer v9 Engine)
 # ==============================================================================
 class RMSNorm(nn.Module):
     def __init__(self, d_model, eps=1e-5):
@@ -211,10 +215,55 @@ class FastMHA(nn.Module):
         return self.out_proj(attn_out)
 
 
+class MultiScaleTemporalFrontEnd(nn.Module):
+    def __init__(self, kernels=(3, 11, 25), init_scale=0.1):
+        super().__init__()
+        self.convs = nn.ModuleList([
+            nn.Conv1d(1, 1, kernel_size=k, padding=k // 2)
+            for k in kernels
+        ])
+        self.fuse = nn.Linear(len(kernels), 1)
+        self.res_scale = nn.Parameter(torch.tensor(float(init_scale)))
+
+    def forward(self, x_var):
+        B, N, L = x_var.shape
+        x_flat = x_var.reshape(B * N, 1, L)
+        ms = torch.stack([conv(x_flat).squeeze(1) for conv in self.convs], dim=-1)
+        delta = F.gelu(self.fuse(ms)).squeeze(-1).reshape(B, N, L)
+        return x_var + self.res_scale * delta
+
+
+class AdaptiveGatedReadoutHead(nn.Module):
+    def __init__(self, d_model, horizon, dropout_rate=0.1, non_negative=True, softplus_beta=10.0):
+        super().__init__()
+        self.non_negative = non_negative
+        self.softplus_beta = float(softplus_beta)
+        self.direct_proj = nn.Linear(d_model, horizon)
+        self.context_mlp = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.GELU(),
+            nn.Dropout(dropout_rate),
+            nn.Linear(d_model, horizon)
+        )
+        self.gate_proj = nn.Linear(d_model, horizon)
+        nn.init.constant_(self.gate_proj.bias, -2.0)
+        nn.init.xavier_uniform_(self.gate_proj.weight, gain=0.01)
+
+    def forward(self, target_token, global_context):
+        direct_out = self.direct_proj(target_token)
+        context_out = self.context_mlp(global_context)
+        gate = torch.sigmoid(self.gate_proj(target_token))
+        raw_out = direct_out + gate * context_out
+        if self.non_negative:
+            return F.softplus(raw_out, beta=self.softplus_beta)
+        return raw_out
+
+
 class InvertedCustomTransformer(nn.Module):
     def __init__(self, lookback, num_variates, horizon, target_ch_idx,
                  d_model=64, num_heads=4, d_ff=256, num_layers=2, dropout_rate=0.1,
-                 endo_indices=None, exo_indices=None):
+                 endo_indices=None, exo_indices=None,
+                 use_multiscale_frontend=True, non_negative=True, softplus_beta=10.0):
         super().__init__()
         self.lookback = lookback
         self.num_variates = num_variates
@@ -226,9 +275,13 @@ class InvertedCustomTransformer(nn.Module):
         self.num_layers = num_layers
         self.endo_indices = endo_indices
         self.exo_indices = exo_indices
+        self.use_multiscale_frontend = bool(use_multiscale_frontend)
 
-        # Disentangled EEO Variate Projections
-        if endo_indices is not None and exo_indices is not None:
+        if self.use_multiscale_frontend:
+            self.ms_frontend = MultiScaleTemporalFrontEnd(kernels=(3, 11, 25), init_scale=0.1)
+
+        # Disentangled EEO Variate Projections (guarded for no-weather datasets)
+        if endo_indices is not None and exo_indices is not None and len(exo_indices) > 0:
             self.use_disentangled_proj = True
             self.endo_proj = nn.Linear(lookback, d_model)
             self.exo_proj  = nn.Linear(lookback, d_model)
@@ -256,12 +309,10 @@ class InvertedCustomTransformer(nn.Module):
         self.enc_final_norm = RMSNorm(d_model)
         self.drop_enc = nn.Dropout(dropout_rate)
 
-        # Dual-Context Readout Head (Target token + Global Mean context)
-        self.out_head = nn.Sequential(
-            nn.Linear(2 * d_model, d_model),
-            nn.GELU(),
-            nn.Dropout(dropout_rate),
-            nn.Linear(d_model, horizon)
+        # Adaptive Gated Residual Non-Negative Readout Head (v8/v9)
+        self.out_head = AdaptiveGatedReadoutHead(
+            d_model, horizon, dropout_rate=dropout_rate,
+            non_negative=non_negative, softplus_beta=softplus_beta
         )
         self.all_attn_layers = list(self.enc_attn)
 
@@ -271,10 +322,14 @@ class InvertedCustomTransformer(nn.Module):
 
         if self.use_disentangled_proj:
             tokens = torch.empty(B, self.num_variates, self.d_model, device=x.device)
-            tokens[:, self.endo_indices, :] = self.endo_proj(x_inv[:, self.endo_indices, :])
+            x_endo = x_inv[:, self.endo_indices, :]
+            if self.use_multiscale_frontend:
+                x_endo = self.ms_frontend(x_endo)
+            tokens[:, self.endo_indices, :] = self.endo_proj(x_endo)
             tokens[:, self.exo_indices, :]  = self.exo_proj(x_inv[:, self.exo_indices, :])
         else:
-            tokens = self.variate_proj(x_inv)
+            x_var = self.ms_frontend(x_inv) if self.use_multiscale_frontend else x_inv
+            tokens = self.variate_proj(x_var)
 
         tokens = self.drop_in(tokens)
 
@@ -291,8 +346,7 @@ class InvertedCustomTransformer(nn.Module):
 
         target_token = tokens[:, self.target_ch_idx, :]
         global_mean  = torch.mean(tokens, dim=1)
-        context = torch.cat([target_token, global_mean], dim=-1)
-        out = self.out_head(context)
+        out = self.out_head(target_token, global_mean)
         return out
 
     def compute_vectorized_orthogonal_penalty(self, strength=1e-5, inter_head_strength=1e-5, eeo_strength=1e-5):
@@ -338,8 +392,28 @@ class InvertedCustomTransformer(nn.Module):
         return penalty
 
 
+def compute_peak_aware_composite_loss(pred, target, alpha=0.5, beta=0.05,
+                                      peak_threshold_scaled=None, peak_weight=0.25, under_asym=0.25):
+    base = alpha * (pred - target) ** 2 + (1.0 - alpha) * F.smooth_l1_loss(pred, target, beta=beta, reduction='none')
+    if peak_threshold_scaled is not None and peak_weight > 0.0:
+        is_peak = (target >= peak_threshold_scaled).float()
+        is_under = (pred < target).float()
+        w = 1.0 + peak_weight * is_peak * (1.0 + under_asym * is_under)
+        return (w * base).mean()
+    return base.mean()
+
+
+def get_orthogonal_reg_multiplier(epoch, max_epochs, warmup_ratio=0.25, min_ratio=0.1):
+    warmup_epochs = int(max_epochs * warmup_ratio)
+    if epoch <= warmup_epochs:
+        return 1.0
+    progress = (epoch - warmup_epochs) / max(1, max_epochs - warmup_epochs)
+    cosine_decay = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return min_ratio + (1.0 - min_ratio) * cosine_decay
+
+
 # ==============================================================================
-# 3. Full Search Optuna Objective Function
+# 3. Full Search Optuna Objective Function (Model 00 v9)
 # ==============================================================================
 def objective(trial):
     # Architecture Search (Locked for capacity parity across benchmarks)
@@ -359,6 +433,12 @@ def objective(trial):
     attn_orthogonal_reg       = trial.suggest_float('attn_orthogonal_reg', 1e-6, 1e-2, log=True)
     inter_head_orthogonal_reg = trial.suggest_float('inter_head_orthogonal_reg', 1e-6, 1e-3, log=True)
     eeo_orthogonal_reg        = trial.suggest_float('eeo_orthogonal_reg', 1e-6, 1e-3, log=True)
+
+    # v9 Loss & Physics Head Hyperparameters
+    loss_alpha    = trial.suggest_float('loss_alpha', 0.35, 0.70, step=0.05)
+    peak_weight   = trial.suggest_float('peak_weight', 0.0, 0.5, step=0.05)
+    under_asym    = trial.suggest_float('under_asym', 0.0, 0.4, step=0.1)
+    softplus_beta = trial.suggest_categorical('softplus_beta', [5.0, 10.0, 15.0, 20.0])
 
     train_loader = DataLoader(
         train_dataset, batch_size=batch_size, shuffle=True, drop_last=True,
@@ -380,10 +460,12 @@ def objective(trial):
         num_layers=num_layers,
         dropout_rate=dropout_rate,
         endo_indices=endo_indices,
-        exo_indices=exo_indices
+        exo_indices=exo_indices,
+        use_multiscale_frontend=True,
+        non_negative=True,
+        softplus_beta=softplus_beta
     ).to(device)
 
-    criterion = nn.MSELoss()
     optimizer = optim.Adam(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
 
     epochs = 30
@@ -393,30 +475,45 @@ def objective(trial):
 
     for epoch in range(1, epochs + 1):
         model.train()
+        reg_mult = get_orthogonal_reg_multiplier(epoch, epochs, warmup_ratio=0.25, min_ratio=0.1)
         for b_X, b_y in train_loader:
             b_X = b_X.to(device, non_blocking=True)
             b_y = b_y.to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
             out = model(b_X)
-            mse_loss = criterion(out, b_y)
-            ortho_loss = model.compute_vectorized_orthogonal_penalty(
-                strength=attn_orthogonal_reg,
-                inter_head_strength=inter_head_orthogonal_reg,
-                eeo_strength=eeo_orthogonal_reg
+            forecast_loss = compute_peak_aware_composite_loss(
+                out, b_y,
+                alpha=loss_alpha,
+                beta=0.05,
+                peak_threshold_scaled=peak_threshold_scaled,
+                peak_weight=peak_weight,
+                under_asym=under_asym
             )
-            loss = mse_loss + ortho_loss
+            ortho_loss = model.compute_vectorized_orthogonal_penalty(
+                strength=attn_orthogonal_reg * reg_mult,
+                inter_head_strength=inter_head_orthogonal_reg * reg_mult,
+                eeo_strength=eeo_orthogonal_reg * reg_mult
+            )
+            loss = forecast_loss + ortho_loss
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
 
+        # Fixed unweighted validation objective for fair trial comparison & pruning
         model.eval()
         val_loss = 0.0
         with torch.inference_mode():
             for b_X, b_y in val_loader:
                 b_X = b_X.to(device, non_blocking=True)
                 b_y = b_y.to(device, non_blocking=True)
-                loss = criterion(model(b_X), b_y)
+                loss = compute_peak_aware_composite_loss(
+                    model(b_X), b_y,
+                    alpha=0.5,
+                    beta=0.05,
+                    peak_threshold_scaled=None,
+                    peak_weight=0.0
+                )
                 val_loss += loss.item() * b_X.size(0)
         val_loss /= len(val_loader.dataset)
 
@@ -440,9 +537,9 @@ def objective(trial):
 # ==============================================================================
 if __name__ == '__main__':
     print("=" * 65)
-    print("🚀 Model 00 Inverted Custom Transformer FULL HPO (Direction 1)")
+    print(f"🚀 Model 00 v9 Inverted Custom Transformer FULL HPO ({dataset_name_tag})")
     print("=" * 65)
-    print("Dataset   : ACN-JPL/JPN Ready (acn_jpl_ready_v3.csv)")
+    print(f"Dataset   : {data_path} (Target: {dataset_name_tag})")
     print("Trials    : 50 Trials (Full Search Space on 100% Chronological Splits)")
     print("Pruner    : MedianPruner (Startup=10, Warmup=10)\n")
     optuna.logging.set_verbosity(optuna.logging.INFO)
@@ -451,7 +548,7 @@ if __name__ == '__main__':
         sampler=optuna.samplers.TPESampler(seed=42),
         pruner=optuna.pruners.MedianPruner(n_startup_trials=10, n_warmup_steps=10),
         direction="minimize",
-        study_name="00_hpo_tfm_custom_pytorch_caltech_full"
+        study_name=f"00_hpo_tfm_custom_pytorch_v9_{dataset_name_tag}"
     )
 
     study.optimize(objective, n_trials=50)
@@ -464,8 +561,9 @@ if __name__ == '__main__':
     print(f"\n  - Lowest Validation Loss: {study.best_value:.6f}")
     print("=" * 65)
 
-    # Save best parameters to JSON
+    # Save best parameters strictly to root (.) per HPC invariant
     output_json = "00_hpo_tfm_custom_pytorch_best_params.json"
+    output_json_dataset = f"00_hpo_tfm_custom_pytorch_best_params_{dataset_name_tag}.json"
     completed_trials = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
     completed_trials.sort(key=lambda t: t.value)
     top_10 = [
@@ -480,6 +578,7 @@ if __name__ == '__main__':
 
     best_data = {
         "model_name": "00_hpo_tfm_custom_pytorch",
+        "version": "v9_multiscale_nonneg_peak",
         "search_mode": "FULL_100_PERCENT",
         "dataset": dataset_name_tag,
         "architecture_paradigm": "inverted_variate_centric_transformer",
@@ -491,12 +590,6 @@ if __name__ == '__main__':
 
     with open(output_json, "w", encoding="utf-8") as f:
         json.dump(best_data, f, indent=4)
-    print(f"\nSaved best parameters to {output_json}")
-
-    # Also archive to best_params directory if exists
-    archive_dir = os.path.join("best_params", dataset_name_tag)
-    os.makedirs(archive_dir, exist_ok=True)
-    archive_json = os.path.join(archive_dir, output_json)
-    with open(archive_json, "w", encoding="utf-8") as f:
+    with open(output_json_dataset, "w", encoding="utf-8") as f:
         json.dump(best_data, f, indent=4)
-    print(f"Archived copy saved to {archive_json}")
+    print(f"\nSaved best parameters strictly to root: {output_json} & {output_json_dataset}")

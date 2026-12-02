@@ -24,6 +24,8 @@
 !README.md
 !AGENTS.md
 !CLAUDE.md
+!slurm/
+!slurm/*.sbatch
 !paper_alignment_state.json
 !run_hpo_all_h100.sbatch
 !run_hpo_18_lightgbm_mixed.sbatch
