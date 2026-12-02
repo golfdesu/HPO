@@ -155,22 +155,24 @@ LOOKBACK = 96
 HORIZON  = 48
 
 def create_windowed_tensors(X_data, y_data, lookback, horizon):
-    X_seq, y_seq = [], []
-    for i in range(len(X_data) - lookback - horizon + 1):
-        X_seq.append(X_data[i : i + lookback])
-        y_seq.append(y_data[i + lookback : i + lookback + horizon])
-    X_t = torch.tensor(np.array(X_seq, dtype=np.float32))
-    y_t = torch.tensor(np.array(y_seq, dtype=np.float32))
+    X_win = np.lib.stride_tricks.sliding_window_view(X_data[:-horizon], window_shape=lookback, axis=0).transpose(0, 2, 1)
+    y_win = np.lib.stride_tricks.sliding_window_view(y_data[lookback:], window_shape=horizon, axis=0)
+    X_t = torch.from_numpy(np.ascontiguousarray(X_win, dtype=np.float32))
+    y_t = torch.from_numpy(np.ascontiguousarray(y_win, dtype=np.float32))
     return X_t, y_t
 
-print("Pre-building sequence tensors...")
+print("Pre-building sequence tensors & pre-loading to compute device...")
 X_train_t, y_train_t = create_windowed_tensors(X_train_scaled, y_train_scaled, LOOKBACK, HORIZON)
 X_val_t,   y_val_t   = create_windowed_tensors(X_val_scaled,   y_val_scaled,   LOOKBACK, HORIZON)
 
-train_dataset = TensorDataset(X_train_t, y_train_t)
-val_dataset   = TensorDataset(X_val_t,   y_val_t)
+X_train_dev = X_train_t.to(device)
+y_train_dev = y_train_t.to(device)
+X_val_dev   = X_val_t.to(device)
+y_val_dev   = y_val_t.to(device)
+n_train = X_train_dev.size(0)
+n_val   = X_val_dev.size(0)
 
-print(f"Dataset Loaded: {data_path} | Train Sequences: {len(train_dataset)}, Val Sequences: {len(val_dataset)}")
+print(f"Dataset Loaded: {data_path} | Train Sequences: {n_train}, Val Sequences: {n_val} (Device: {device})")
 print(f"Variates: {NUM_VARIATES} (Endogenous: {len(endo_indices)}, Exogenous: {len(exo_indices)})")
 
 # ==============================================================================
@@ -285,9 +287,14 @@ class InvertedCustomTransformer(nn.Module):
             self.use_disentangled_proj = True
             self.endo_proj = nn.Linear(lookback, d_model)
             self.exo_proj  = nn.Linear(lookback, d_model)
+            self.register_buffer("endo_idx_buf", torch.as_tensor(endo_indices, dtype=torch.long))
+            self.register_buffer("exo_idx_buf", torch.as_tensor(exo_indices, dtype=torch.long))
         else:
             self.use_disentangled_proj = False
             self.variate_proj = nn.Linear(lookback, d_model)
+
+        self.register_buffer("eye_d_model", torch.eye(d_model).unsqueeze(0))
+        self.register_buffer("eye_num_heads", torch.eye(num_heads).unsqueeze(0))
 
         self.drop_in = nn.Dropout(dropout_rate)
 
@@ -321,12 +328,12 @@ class InvertedCustomTransformer(nn.Module):
         x_inv = x.transpose(1, 2)  # [batch, num_variates, lookback]
 
         if self.use_disentangled_proj:
-            tokens = torch.empty(B, self.num_variates, self.d_model, device=x.device)
-            x_endo = x_inv[:, self.endo_indices, :]
+            tokens = torch.empty(B, self.num_variates, self.d_model, device=x.device, dtype=x.dtype)
+            x_endo = x_inv[:, self.endo_idx_buf, :]
             if self.use_multiscale_frontend:
                 x_endo = self.ms_frontend(x_endo)
-            tokens[:, self.endo_indices, :] = self.endo_proj(x_endo)
-            tokens[:, self.exo_indices, :]  = self.exo_proj(x_inv[:, self.exo_indices, :])
+            tokens[:, self.endo_idx_buf, :] = self.endo_proj(x_endo)
+            tokens[:, self.exo_idx_buf, :]  = self.exo_proj(x_inv[:, self.exo_idx_buf, :])
         else:
             x_var = self.ms_frontend(x_inv) if self.use_multiscale_frontend else x_inv
             tokens = self.variate_proj(x_var)
@@ -350,9 +357,8 @@ class InvertedCustomTransformer(nn.Module):
         return out
 
     def compute_vectorized_orthogonal_penalty(self, strength=1e-5, inter_head_strength=1e-5, eeo_strength=1e-5):
-        ref_device = self.endo_proj.weight.device if self.use_disentangled_proj else self.variate_proj.weight.device
         if strength <= 0.0 and inter_head_strength <= 0.0 and eeo_strength <= 0.0:
-            return torch.tensor(0.0, device=ref_device)
+            return torch.zeros((), device=self.eye_d_model.device)
 
         q_weights = [layer.q_proj.weight for layer in self.all_attn_layers]
         k_weights = [layer.k_proj.weight for layer in self.all_attn_layers]
@@ -363,13 +369,12 @@ class InvertedCustomTransformer(nn.Module):
         stacked_v_out = torch.stack(v_weights + out_weights, dim=0)
         all_weights = torch.cat([stacked_qk, stacked_v_out], dim=0)
 
-        penalty = torch.tensor(0.0, device=all_weights.device)
+        penalty = torch.zeros((), device=all_weights.device)
 
         # 1. Intra-Matrix Isometry
         if strength > 0.0:
             wt_w = torch.bmm(all_weights.transpose(1, 2), all_weights)
-            eye = torch.eye(self.d_model, device=all_weights.device).unsqueeze(0)
-            penalty = penalty + strength * torch.sum((wt_w - eye) ** 2)
+            penalty = penalty + strength * torch.sum((wt_w - self.eye_d_model) ** 2)
 
         # 2. Inter-Head Diversity
         num_qk = stacked_qk.size(0)
@@ -377,7 +382,7 @@ class InvertedCustomTransformer(nn.Module):
             w_heads_flat = stacked_qk.view(num_qk, self.num_heads, -1)
             head_norms = torch.norm(w_heads_flat, dim=-1, keepdim=True) + 1e-8
             norm_gram = torch.bmm(w_heads_flat, w_heads_flat.transpose(1, 2)) / (head_norms * head_norms.transpose(1, 2))
-            off_diag = norm_gram - torch.eye(self.num_heads, device=all_weights.device).unsqueeze(0)
+            off_diag = norm_gram - self.eye_num_heads
             inter_loss = torch.sum(off_diag ** 2) / (self.num_heads * (self.num_heads - 1))
             penalty = penalty + inter_head_strength * inter_loss
 
@@ -390,6 +395,15 @@ class InvertedCustomTransformer(nn.Module):
             penalty = penalty + eeo_strength * eeo_loss
 
         return penalty
+
+
+def make_adam_optimizer(params, lr, weight_decay, dev):
+    if dev.type == 'cuda':
+        try:
+            return optim.Adam(params, lr=lr, weight_decay=weight_decay, fused=True)
+        except Exception:
+            pass
+    return optim.Adam(params, lr=lr, weight_decay=weight_decay)
 
 
 def compute_peak_aware_composite_loss(pred, target, alpha=0.5, beta=0.05,
@@ -440,15 +454,6 @@ def objective(trial):
     under_asym    = trial.suggest_float('under_asym', 0.0, 0.4, step=0.1)
     softplus_beta = trial.suggest_categorical('softplus_beta', [5.0, 10.0, 15.0, 20.0])
 
-    train_loader = DataLoader(
-        train_dataset, batch_size=batch_size, shuffle=True, drop_last=True,
-        pin_memory=(device.type == 'cuda')
-    )
-    val_loader   = DataLoader(
-        val_dataset, batch_size=batch_size, shuffle=False, drop_last=False,
-        pin_memory=(device.type == 'cuda')
-    )
-
     model = InvertedCustomTransformer(
         lookback=LOOKBACK,
         num_variates=NUM_VARIATES,
@@ -466,19 +471,23 @@ def objective(trial):
         softplus_beta=softplus_beta
     ).to(device)
 
-    optimizer = optim.Adam(model.parameters(), lr=learning_rate, weight_decay=weight_decay)
+    optimizer = make_adam_optimizer(model.parameters(), lr=learning_rate, weight_decay=weight_decay, dev=device)
 
     epochs = 30
     patience = 10
     patience_counter = 0
     best_val_loss = float('inf')
+    n_batches_train = n_train // batch_size
+    eval_batch_size = 1024
 
     for epoch in range(1, epochs + 1):
         model.train()
+        perm = torch.randperm(n_train, device=device)
         reg_mult = get_orthogonal_reg_multiplier(epoch, epochs, warmup_ratio=0.25, min_ratio=0.1)
-        for b_X, b_y in train_loader:
-            b_X = b_X.to(device, non_blocking=True)
-            b_y = b_y.to(device, non_blocking=True)
+        for b_i in range(n_batches_train):
+            idx = perm[b_i * batch_size : (b_i + 1) * batch_size]
+            b_X = X_train_dev[idx]
+            b_y = y_train_dev[idx]
 
             optimizer.zero_grad(set_to_none=True)
             out = model(b_X)
@@ -502,20 +511,20 @@ def objective(trial):
 
         # Fixed unweighted validation objective for fair trial comparison & pruning
         model.eval()
-        val_loss = 0.0
+        val_loss_acc = torch.zeros((), device=device)
         with torch.inference_mode():
-            for b_X, b_y in val_loader:
-                b_X = b_X.to(device, non_blocking=True)
-                b_y = b_y.to(device, non_blocking=True)
-                loss = compute_peak_aware_composite_loss(
+            for v_i in range(0, n_val, eval_batch_size):
+                b_X = X_val_dev[v_i : v_i + eval_batch_size]
+                b_y = y_val_dev[v_i : v_i + eval_batch_size]
+                v_loss = compute_peak_aware_composite_loss(
                     model(b_X), b_y,
                     alpha=0.5,
                     beta=0.05,
                     peak_threshold_scaled=None,
                     peak_weight=0.0
                 )
-                val_loss += loss.item() * b_X.size(0)
-        val_loss /= len(val_loader.dataset)
+                val_loss_acc += v_loss.detach() * b_X.size(0)
+        val_loss = float(val_loss_acc.item() / n_val)
 
         if val_loss < best_val_loss:
             best_val_loss = val_loss
